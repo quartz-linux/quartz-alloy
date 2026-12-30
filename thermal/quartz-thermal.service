@@ -1,0 +1,12 @@
+[Unit]
+Description=Googlebook thermal throttling
+
+[Service]
+ExecStart=/usr/bin/quartz-thermal daemon
+Restart=on-failure
+# runs however the daemon went away, including a crash or a kill, so the fans
+# are never left stuck in manual mode
+ExecStopPost=/usr/bin/quartz-thermal release
+
+[Install]
+WantedBy=multi-user.target

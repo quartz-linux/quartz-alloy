@@ -1,0 +1,84 @@
+# thermal profiles for the googlebook. copy to /etc/quartz-thermal.toml to change them.
+#
+# each rule watches one sensor. when the temperature reaches thresholds[n] the
+# limit becomes cpu_max_khz[n] or gpu_max_hz[n]. it steps back up once the
+# temperature falls hysteresis[n] below that threshold. with several rules the
+# lowest limit wins.
+#
+# fan_duty[n] (0 to 255) works the same way but is a minimum: the fans never go
+# below what the ec chose itself, and below the first threshold they're left to
+# the ec entirely. the ec's own curve peaks around 140 to 170 under full load.
+
+default_profile = "stock"
+
+# seconds between checks, and between checks while something is being throttled
+interval = 1
+fast_interval = 0.25
+
+[sensors]
+# the one core sensor the stock policy watches (its cpu-0-0-0-thermal)
+cpu_core0 = { zones = "cpu0-0-top-thermal" }
+# hottest of all the cpu sensors
+cpu_hottest = { zones = "cpu*-thermal", combine = "max" }
+# the ec's ambient sensor, which stock treats as skin temperature with a small offset
+skin = { hwmon = "cros_ec", label = "ambient", offset = 0.15 }
+
+[profiles.stock]
+description = "the table android ships for this laptop: cool and quiet, slower under sustained load"
+
+[[profiles.stock.rules]]
+sensor = "cpu_core0"
+thresholds = [66, 69, 72, 75, 80, 85]
+hysteresis = [3, 2, 2, 2, 4, 4]
+cpu_max_khz = [3206400, 2976000, 2707200, 1920000, 1670400, 710400]
+
+[[profiles.stock.rules]]
+sensor = "skin"
+thresholds = [60, 63, 65, 68, 71, 78]
+hysteresis = [2, 2, 2, 2, 2, 5]
+cpu_max_khz = [3206400, 2976000, 2707200, 1920000, 1670400, 710400]
+# stock shuts the system down when skin temperature reaches this
+poweroff_at = 82
+
+[[profiles.stock.rules]]
+sensor = "skin"
+thresholds = [53, 57, 61, 65, 74, 80]
+hysteresis = [4, 3, 3, 3, 5, 4]
+gpu_max_hz = [1250000000, 1100000000, 925000000, 687000000, 687000000, 390000000]
+
+[profiles.balanced]
+description = "full speed for bursts, uses the fans first, backs off before sitting near 100 C"
+
+[[profiles.balanced.rules]]
+sensor = "cpu_hottest"
+thresholds = [75, 80, 84]
+hysteresis = [4, 3, 3]
+fan_duty = [190, 225, 255]
+
+[[profiles.balanced.rules]]
+sensor = "cpu_hottest"
+thresholds = [85, 88, 91, 94, 97]
+hysteresis = [3, 2, 2, 2, 2]
+cpu_max_khz = [3206400, 2976000, 2707200, 2188800, 1670400]
+
+[[profiles.balanced.rules]]
+sensor = "skin"
+thresholds = [66, 70, 74, 78]
+hysteresis = [2, 2, 2, 3]
+cpu_max_khz = [2976000, 2707200, 1920000, 1670400]
+poweroff_at = 82
+
+[[profiles.balanced.rules]]
+sensor = "skin"
+thresholds = [65, 70, 75, 80]
+hysteresis = [3, 3, 3, 4]
+gpu_max_hz = [1100000000, 925000000, 687000000, 390000000]
+
+[profiles.performance]
+description = "no frequency limits, fans to full early. the kernel still throttles the gpu at 95 C and powers off at 115 C"
+
+[[profiles.performance.rules]]
+sensor = "cpu_hottest"
+thresholds = [70, 78, 85]
+hysteresis = [5, 4, 4]
+fan_duty = [190, 225, 255]

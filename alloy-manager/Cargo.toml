@@ -1,0 +1,28 @@
+[package]
+name = "alloy-manager"
+version.workspace = true
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["Charlie Hamazato (chardidathing)"]
+description = "Alloy, the control panel for the googlebook"
+
+[features]
+# lets the dev examples render pages offscreen. not for the installed binary
+shots = ["gpui-kit/test-support"]
+
+[dependencies]
+alloy-common.workspace = true
+# pinned: the kit moves fast and its api changes between releases
+gpui-kit = "=1.2.0"
+zbus = { workspace = true, features = ["async-io"] }
+serde.workspace = true
+serde_json.workspace = true
+# only for StreamExt on the bus signal streams. zbus already pulls it in
+futures-lite = "2"
+
+[dev-dependencies]
+zbus = { workspace = true, features = ["async-io", "blocking-api"] }
+
+[[example]]
+name = "shots"
+required-features = ["shots"]

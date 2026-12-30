@@ -1,0 +1,301 @@
+#!/usr/bin/python3
+"""thermal throttling for the googlebook, done in userspace so it can have profiles.
+
+  quartz-thermal daemon          run the control loop (the systemd service does this)
+  quartz-thermal list            show the profiles
+  quartz-thermal set <profile>   switch profile, kept across reboots
+  quartz-thermal status          show temperatures and current limits
+  quartz-thermal release         drop all limits and give the fans back to the ec
+
+mainline only powers the laptop off at 115 C and otherwise lets the cpu run as hot
+as the firmware allows. android on this laptop caps cpu and gpu frequency in steps
+from 66 C. the profiles in the config reproduce that table, the mainline behaviour,
+and something in between.
+"""
+import fnmatch
+import glob
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+
+CONFIG_PATHS = ['/etc/quartz-thermal.toml', '/usr/share/quartz-thermal/config.toml']
+PROFILE_FILE = '/var/lib/quartz-thermal/profile'
+# profiles made in alloy. alloyd writes this file and checks what goes in it.
+# same shape as the config's [profiles] table, as json: {"name": {"description": ..., "rules": [...]}}
+CUSTOM_FILE = '/var/lib/quartz-thermal/custom.json'
+STATUS_FILE = '/run/quartz-thermal/status.json'
+
+CPU_POLICIES = '/sys/devices/system/cpu/cpufreq/policy*'
+GPU_DEVFREQ = '/sys/class/devfreq/*.gpu'
+
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def load_config():
+    for path in CONFIG_PATHS:
+        if os.path.exists(path):
+            with open(path, 'rb') as f:
+                config = tomllib.load(f)
+            config['profiles'] = custom_profiles() | config['profiles']
+            return config
+    sys.exit('no config found in ' + ' or '.join(CONFIG_PATHS))
+
+
+def custom_profiles():
+    """a profile with the name of a built-in one loses to it. a broken file means no custom profiles."""
+    try:
+        with open(CUSTOM_FILE) as f:
+            custom = json.load(f)
+        for profile in custom.values():
+            for spec in profile.get('rules', []):
+                Rule(spec)
+                if len(spec.get('hysteresis', spec['thresholds'])) != len(spec['thresholds']):
+                    raise ValueError('hysteresis and thresholds differ in length')
+                for table in ('cpu_max_khz', 'gpu_max_hz', 'fan_duty'):
+                    if len(spec.get(table, spec['thresholds'])) != len(spec['thresholds']):
+                        raise ValueError(f'{table} and thresholds differ in length')
+        return custom
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f'ignoring {CUSTOM_FILE}: {e}', file=sys.stderr, flush=True)
+        return {}
+
+
+def custom_stamp():
+    try:
+        return os.stat(CUSTOM_FILE).st_mtime_ns
+    except OSError:
+        return None
+
+
+def chosen_profile(config):
+    try:
+        name = read(PROFILE_FILE)
+    except FileNotFoundError:
+        name = ''
+    return name if name in config['profiles'] else config['default_profile']
+
+
+class Sensor:
+    """one temperature in degrees c, from thermal zones or a hwmon channel."""
+
+    def __init__(self, spec):
+        self.offset = spec.get('offset', 0)
+        self.combine = max if spec.get('combine', 'max') == 'max' else min
+        self.paths = []
+        if 'zones' in spec:
+            for zone in glob.glob('/sys/class/thermal/thermal_zone*'):
+                if fnmatch.fnmatch(read(zone + '/type'), spec['zones']):
+                    self.paths.append(zone + '/temp')
+        else:
+            for hwmon in glob.glob('/sys/class/hwmon/hwmon*'):
+                if read(hwmon + '/name') != spec['hwmon']:
+                    continue
+                for label in glob.glob(hwmon + '/temp*_label'):
+                    if read(label) == spec['label']:
+                        self.paths.append(label.replace('_label', '_input'))
+
+    def temp(self):
+        values = []
+        for path in self.paths:
+            try:
+                values.append(int(read(path)) / 1000)
+            except (OSError, ValueError):
+                # a zone can fail to read while its sensor is powered down
+                pass
+        return self.combine(values) + self.offset if values else None
+
+
+class Rule:
+    """steps a frequency limit down as a sensor crosses thresholds, with hysteresis."""
+
+    def __init__(self, spec):
+        self.sensor = spec['sensor']
+        self.thresholds = spec.get('thresholds', [])
+        self.hysteresis = spec.get('hysteresis', [0] * len(self.thresholds))
+        self.cpu_max_khz = spec.get('cpu_max_khz')
+        self.gpu_max_hz = spec.get('gpu_max_hz')
+        self.fan_duty = spec.get('fan_duty')
+        self.poweroff_at = spec.get('poweroff_at')
+        self.level = 0
+
+    def update(self, temp):
+        while self.level < len(self.thresholds) and temp >= self.thresholds[self.level]:
+            self.level += 1
+        while self.level > 0 and temp < self.thresholds[self.level - 1] - self.hysteresis[self.level - 1]:
+            self.level -= 1
+
+    def limit(self, table):
+        return table[self.level - 1] if table and self.level > 0 else None
+
+
+class Limits:
+    """writes frequency caps. both files are pm qos requests, so they combine with the
+    kernel's own cooling instead of fighting it."""
+
+    def __init__(self):
+        self.cpu = [(p + '/scaling_max_freq', int(read(p + '/cpuinfo_max_freq'))) for p in glob.glob(CPU_POLICIES)]
+        self.gpu = [(d + '/max_freq', max(int(f) for f in read(d + '/available_frequencies').split()))
+                    for d in glob.glob(GPU_DEVFREQ)]
+        self.current = {}
+
+    def apply(self, targets, limit):
+        for path, highest in targets:
+            value = min(limit, highest) if limit else highest
+            if self.current.get(path) != value:
+                with open(path, 'w') as f:
+                    f.write(str(value))
+                self.current[path] = value
+
+    def release(self):
+        self.apply(self.cpu, None)
+        self.apply(self.gpu, None)
+
+
+class Fans:
+    """raises fan speed above what the ec chose. the ec runs its own curve off board
+    sensors that read much cooler than the cores, and tops out around 60% duty."""
+
+    def __init__(self):
+        self.pwms = []
+        for hwmon in glob.glob('/sys/class/hwmon/hwmon*'):
+            if read(hwmon + '/name') == 'cros_ec':
+                self.pwms = sorted(p for p in glob.glob(hwmon + '/pwm*') if not p.endswith('_enable'))
+        # the duty the ec was asking for when we took over, per fan
+        self.ec_duty = {}
+
+    def apply(self, duty):
+        for pwm in self.pwms:
+            manual = read(pwm + '_enable') == '1'
+            if not duty:
+                if manual:
+                    self.write(pwm + '_enable', 2)
+                continue
+            if not manual:
+                # once in manual mode the ec's own choice can't be seen any more, so
+                # remember it and never go below it
+                self.ec_duty[pwm] = int(read(pwm))
+                self.write(pwm + '_enable', 1)
+            self.write(pwm, max(duty, self.ec_duty.get(pwm, 0)))
+
+    def write(self, path, value):
+        if read(path) != str(value):
+            with open(path, 'w') as f:
+                f.write(str(value))
+
+    def release(self):
+        self.apply(None)
+
+
+def daemon():
+    config = load_config()
+    sensors = {name: Sensor(spec) for name, spec in config['sensors'].items()}
+    limits = Limits()
+    fans = Fans()
+    os.makedirs(os.path.dirname(STATUS_FILE), exist_ok=True)
+
+    def stop(*_):
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    try:
+        control_loop(config, sensors, limits, fans)
+    finally:
+        limits.release()
+        fans.release()
+
+
+def control_loop(config, sensors, limits, fans):
+    profile = None
+    rules = []
+    stamp = custom_stamp()
+    while True:
+        if custom_stamp() != stamp:
+            # an edited profile takes effect right away, also when it's the one in use
+            stamp = custom_stamp()
+            config = load_config()
+            profile = None
+        name = chosen_profile(config)
+        if name != profile:
+            profile = name
+            rules = [Rule(spec) for spec in config['profiles'][name].get('rules', [])]
+            print(f'profile {name}', flush=True)
+
+        temps = {name: sensor.temp() for name, sensor in sensors.items()}
+        cpu_limit = gpu_limit = fan_duty = None
+        for rule in rules:
+            temp = temps.get(rule.sensor)
+            if temp is None:
+                continue
+            rule.update(temp)
+            if rule.poweroff_at and temp >= rule.poweroff_at:
+                print(f'{rule.sensor} at {temp:.1f} C, powering off', flush=True)
+                subprocess.run(['systemctl', 'poweroff'])
+            cpu = rule.limit(rule.cpu_max_khz)
+            gpu = rule.limit(rule.gpu_max_hz)
+            cpu_limit = min(filter(None, [cpu_limit, cpu]), default=None)
+            gpu_limit = min(filter(None, [gpu_limit, gpu]), default=None)
+            fan_duty = max(filter(None, [fan_duty, rule.limit(rule.fan_duty)]), default=None)
+        limits.apply(limits.cpu, cpu_limit)
+        limits.apply(limits.gpu, gpu_limit)
+        fans.apply(fan_duty)
+
+        status = {'profile': profile, 'temps': temps, 'cpu_max_khz': cpu_limit, 'gpu_max_hz': gpu_limit,
+                  'fan_duty': fan_duty,
+                  'levels': [f'{r.sensor}:{r.level}/{len(r.thresholds)}' for r in rules]}
+        with open(STATUS_FILE + '.tmp', 'w') as f:
+            json.dump(status, f)
+        os.replace(STATUS_FILE + '.tmp', STATUS_FILE)
+
+        # react quickly while throttling, like the stock policy does
+        throttling = any(r.level for r in rules)
+        time.sleep(config.get('fast_interval', 0.25) if throttling else config.get('interval', 1))
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else 'status'
+    if command == 'daemon':
+        daemon()
+    elif command == 'list':
+        config = load_config()
+        active = chosen_profile(config)
+        for name, profile in config['profiles'].items():
+            print(f"{'*' if name == active else ' '} {name:12} {profile.get('description', '')}")
+    elif command == 'set' and len(sys.argv) == 3:
+        if sys.argv[2] not in load_config()['profiles']:
+            sys.exit(f'no profile called {sys.argv[2]}')
+        os.makedirs(os.path.dirname(PROFILE_FILE), exist_ok=True)
+        with open(PROFILE_FILE, 'w') as f:
+            f.write(sys.argv[2] + '\n')
+    elif command == 'status':
+        try:
+            status = json.loads(read(STATUS_FILE))
+        except FileNotFoundError:
+            sys.exit('the daemon is not running')
+        print(f"profile: {status['profile']}")
+        for name, temp in status['temps'].items():
+            print(f'{name}: ' + (f'{temp:.1f} C' if temp is not None else 'unreadable'))
+        cpu, gpu = status['cpu_max_khz'], status['gpu_max_hz']
+        print('cpu limit: ' + (f'{cpu / 1e6:.2f} GHz' if cpu else 'none'))
+        print('gpu limit: ' + (f'{gpu / 1e6:.0f} MHz' if gpu else 'none'))
+        fan = status.get('fan_duty')
+        print('fans: ' + (f'at least {fan * 100 // 255}%' if fan else 'left to the ec'))
+        print('levels: ' + ' '.join(status['levels']))
+    elif command == 'release':
+        Limits().release()
+        Fans().release()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    main()

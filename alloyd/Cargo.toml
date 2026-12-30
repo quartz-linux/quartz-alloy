@@ -1,0 +1,17 @@
+[package]
+name = "alloyd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+alloy-common.workspace = true
+zbus = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# preserve_order keeps the profiles listed in the order the config has them
+toml = { version = "0.8", default-features = false, features = ["parse", "preserve_order"] }
+libc = "0.2"

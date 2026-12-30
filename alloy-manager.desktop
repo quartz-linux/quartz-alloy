@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Alloy
+Comment=Temperatures, thermal profiles and the glow bar
+Exec=alloy-manager
+Icon=alloy-manager
+Categories=System;Settings;

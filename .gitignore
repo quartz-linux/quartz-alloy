@@ -1,0 +1,4 @@
+target/
+packaging/work/
+packaging/out/
+native-build.log

@@ -1,0 +1,9 @@
+# alloyd settings. copy to /etc/alloyd.toml to change them.
+
+# which thermal profile each of the desktop's power profiles picks, when
+# following is switched on (alloyctl follow on). the names on the right
+# are quartz-thermal's.
+[power_profiles]
+power-saver = "stock"
+balanced = "balanced"
+performance = "performance"

@@ -1,0 +1,12 @@
+[Unit]
+Description=Googlebook controls (thermal profiles, glow bar) on the system bus
+After=quartz-thermal.service
+
+[Service]
+Type=dbus
+BusName=org.alloy.Daemon
+ExecStart=/usr/libexec/alloyd
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
